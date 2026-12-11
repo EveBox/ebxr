@@ -1,0 +1,116 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+    tags:
+      - '[0-9]+.[0-9]+.[0-9]+'
+      - '[0-9]+.[0-9]+.[0-9]+-*'
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Linux (${{ matrix.target }})
+    if: github.event.deleted != true
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            target: x86_64-unknown-linux-musl
+          - runner: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-musl
+    runs-on: ${{ matrix.runner }}
+    env:
+      TARGET: ${{ matrix.target }}
+      TARGET_CC: musl-gcc
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install musl and stable Rust
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y musl-tools
+          rustup toolchain install stable --profile minimal --target "$TARGET" --no-self-update
+
+      - name: Build and test the release binary
+        run: |
+          cargo +stable build --locked --release --target "$TARGET"
+          cargo +stable test --locked --release --target "$TARGET"
+          binary="target/$TARGET/release/ebxr"
+          "$binary" --version
+          python3 tests/login_pty.py "$binary"
+          readelf -l -d "$binary" > elf.txt
+          if grep -E 'INTERP|NEEDED' elf.txt; then
+            echo 'Expected a statically linked binary' >&2
+            exit 1
+          fi
+
+      - name: Package Linux archive
+        run: |
+          cargo +stable metadata --locked --format-version 1 --filter-platform "$TARGET" > packages.json
+          python3 - <<'PY' > THIRD-PARTY-NOTICES.txt
+          import json
+          from pathlib import Path
+
+          for crate in json.loads(Path("packages.json").read_text())["packages"]:
+              if not crate["source"]:
+                  continue
+              name, version = crate["name"], crate["version"]
+              print(f"\n{name} {version} ({crate['license']})")
+              print(f"Source: https://crates.io/crates/{name}/{version}/download")
+              for path in sorted(Path(crate["manifest_path"]).parent.iterdir()):
+                  if path.is_file() and path.name.upper().startswith(("LICENSE", "NOTICE", "COPYING", "COPYRIGHT", "UNLICENSE")):
+                      print(f"\n{path.name}\n{path.read_text()}")
+          PY
+          tar -czf "ebxr-$TARGET.tar.gz" README.md LICENSE-MIT LICENSE-APACHE THIRD-PARTY-NOTICES.txt \
+            -C "target/$TARGET/release" ebxr
+
+      - name: Test the installer with the packaged binary
+        run: bash tests/install.sh "ebxr-$TARGET.tar.gz"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ebxr-${{ matrix.target }}
+          path: ebxr-${{ matrix.target }}.tar.gz
+          if-no-files-found: error
+          compression-level: 0
+
+      - name: Upload the shared installer once
+        if: matrix.target == 'x86_64-unknown-linux-musl'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ebxr-installer
+          path: install.sh
+          if-no-files-found: error
+
+  release:
+    name: Publish GitHub release
+    needs: build
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: ebxr-*
+          merge-multiple: true
+
+      - name: Publish the installer, archives and checksums
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          assets=(install.sh ebxr-{x86_64,aarch64}-unknown-linux-musl.tar.gz)
+          sha256sum "${assets[@]}" > SHA256SUMS
+          flags=()
+          if [[ "$GITHUB_REF_NAME" == *-* ]]; then
+            flags+=(--prerelease --latest=false)
+          fi
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" \
+            --verify-tag --generate-notes "${flags[@]}" "${assets[@]}" SHA256SUMS
