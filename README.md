@@ -30,7 +30,14 @@ grep -F "  $archive" SHA256SUMS | sha256sum --check &&
 
 ### From source
 
-To build from this repository with stable Rust and a C compiler installed, run
+With stable Rust and a C compiler installed, you can install the latest code
+from the default branch directly from GitHub:
+
+```sh
+cargo install --git https://github.com/EveBox/ebxr.git --locked
+```
+
+Or, from the root of a local checkout, run
 
 ```sh
 cargo install --locked --path .
